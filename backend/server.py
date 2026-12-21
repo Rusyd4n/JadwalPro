@@ -88,6 +88,11 @@ class ScheduleSlot(BaseModel):
     slot: int
     subject_id: str
     teacher_id: str
+    # True hanya untuk penempatan manual paksa (force=true) yang BENAR-BENAR
+    # melanggar (guru unavailable / double-booked). Frontend menandainya
+    # dengan fill biru pada tabel Master. Slot hasil scheduler (auto/rebuild/
+    # optimize) tidak membawa field ini.
+    forced: bool = False
 
 
 class SessionData(BaseModel):
@@ -1779,8 +1784,11 @@ async def get_schedule(request: Request):
 async def upsert_slot(payload: ScheduleSlot, request: Request, force: bool = False):
     """Tempatkan 1 slot manual dengan validasi constraint.
 
-    - Guru double-booked (kelas lain di day+slot sama): SELALU ditolak (409).
-    - Guru unavailable / slot invalid: ditolak (409) kecuali force=true.
+    - Guru double-booked (kelas lain di day+slot sama) atau guru unavailable
+      pada slot itu: ditolak (409, can_force=true) kecuali force=true —
+      dipakai drag-and-drop manual; penempatan paksa yang benar-benar
+      melanggar disimpan dengan forced=true (fill biru di tabel Master).
+    - Slot di luar konfigurasi hari/kelas (invalid_slot): selalu ditolak.
     """
     await require_user(request)
     teachers = await db.teachers.find({}, {"_id": 0}).to_list(500)
@@ -1798,23 +1806,29 @@ async def upsert_slot(payload: ScheduleSlot, request: Request, force: bool = Fal
             "code": "invalid_slot", "can_force": False,
             "message": f"{payload.day} JP{payload.slot} di luar batas konfigurasi kelas ini",
         })
+    effective_force = force or payload.forced
     clash = await db.schedule.find_one({
         "teacher_id": payload.teacher_id,
         "day": payload.day,
         "slot": payload.slot,
         "class_id": {"$ne": payload.class_id},
     }, {"_id": 0})
-    if clash:
+    unavailable = bool(teacher and teacher.get("availability", {}).get(f"{payload.day}-{payload.slot}") == "unavailable")
+    if clash and not effective_force:
         other = class_map.get(clash["class_id"], {}).get("name", clash["class_id"])
         raise HTTPException(status_code=409, detail={
-            "code": "teacher_double_booked", "can_force": False,
+            "code": "teacher_double_booked", "can_force": True,
             "message": f"{tname} sudah mengajar kelas {other} pada {payload.day} JP{payload.slot}",
         })
-    if teacher and teacher.get("availability", {}).get(f"{payload.day}-{payload.slot}") == "unavailable" and not force:
+    if unavailable and not effective_force:
         raise HTTPException(status_code=409, detail={
             "code": "availability_violation", "can_force": True,
             "message": f"{tname} tidak tersedia pada {payload.day} JP{payload.slot}",
         })
+    # forced=true dicatat HANYA bila penempatan ini nyata-nyata melanggar —
+    # force=true untuk memulihkan slot bersih (mis. undo pindah) tidak
+    # boleh ikut tertandai biru.
+    payload.forced = bool(effective_force and (unavailable or clash))
     # remove any existing slot for that class+day+slot (class-owns-slot)
     await db.schedule.delete_many({
         "class_id": payload.class_id,

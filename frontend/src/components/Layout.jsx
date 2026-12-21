@@ -149,7 +149,7 @@ export default function Layout({ user, children }) {
           <PanelLeftOpen size={16} />
         </button>
       )}
-      <main className="flex-1 overflow-x-hidden print-container">{children}</main>
+      <main className="flex-1 overflow-x-clip print-container">{children}</main>
     </div>
   );
 }

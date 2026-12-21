@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState, useMemo } from "react";
+import { Fragment, useEffect, useState, useMemo, useRef } from "react";
 import api from "@/lib/api";
 import { DAYS, DAY_ID } from "@/lib/constants";
 import { conflictSnippet } from "@/lib/conflicts";
@@ -8,7 +8,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sparkles, Trash2, AlertTriangle, X, GripVertical, Info, RefreshCw, PanelLeftClose, PanelLeftOpen, LayoutGrid, Square, Plus, Bot } from "lucide-react";
+import { Sparkles, Trash2, AlertTriangle, X, GripVertical, Info, RefreshCw, PanelLeftClose, PanelLeftOpen, LayoutGrid, Square, Plus, Bot, Undo2, Redo2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   DndContext, useDraggable, useDroppable, DragOverlay,
@@ -95,7 +95,7 @@ function DraggableFilledCell({ cell, subject, teacher, conflict, hint, onClear }
   );
 }
 
-function MasterScheduleCell({ cell, code, color, title, conflict, dimmed, onClear }) {
+function MasterScheduleCell({ cell, code, color, title, conflict, forced, dimmed, onClear }) {
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `slot::${cell.id}`,
     data: { type: "slot", cell },
@@ -106,20 +106,30 @@ function MasterScheduleCell({ cell, code, color, title, conflict, dimmed, onClea
       {...attributes}
       {...listeners}
       data-testid={`master-cell-${cell.day}-${cell.slot}-${cell.class_id}`}
+      data-forced={forced ? "true" : undefined}
       title={title}
       className={`relative rounded text-center py-1.5 px-1 text-xs font-mono font-semibold group cursor-grab active:cursor-grabbing transition-colors duration-150 ${
         isDragging ? "opacity-30" : ""
-      } ${dimmed && !conflict ? "bg-white border border-slate-200 text-slate-400" : ""}`}
+      } ${dimmed && !conflict && !forced ? "bg-white border border-slate-200 text-slate-400" : ""}`}
       style={
-        conflict
+        forced
           ? {
-              background: "rgba(239, 68, 68, 0.5)",
-              border: "2px solid #B91C1C",
-              color: "#7F1D1D",
+              // Fill biru = slot manual forced (sengaja ditempatkan di blok
+              // konflik/unavailable). Didahulukan dari merah konflik agar
+              // mudah dibedakan dari konflik hasil scheduler.
+              background: "rgba(59, 130, 246, 0.45)",
+              border: "2px solid #1D4ED8",
+              color: "#1E3A8A",
             }
-          : dimmed
-            ? undefined
-            : { background: color + "26", borderLeft: `3px solid ${color}` }
+          : conflict
+            ? {
+                background: "rgba(239, 68, 68, 0.5)",
+                border: "2px solid #B91C1C",
+                color: "#7F1D1D",
+              }
+            : dimmed
+              ? undefined
+              : { background: color + "26", borderLeft: `3px solid ${color}` }
       }
     >
       {code}
@@ -167,6 +177,13 @@ export default function ScheduleBuilder() {
   const [rebuildLoading, setRebuildLoading] = useState(false);
   const [optimizeLoading, setOptimizeLoading] = useState(false);
   const [activeDrag, setActiveDrag] = useState(null);
+  // Undo/redo manual (khusus mode Master): stack berisi perubahan sel
+  // {label, changes:[{class_id, day, slot, before, after}]} — before/after
+  // adalah dokumen slot (atau null). Ref agar tidak stale di handler/keyboard.
+  const undoStackRef = useRef([]);
+  const redoStackRef = useRef([]);
+  const [, setHistoryVersion] = useState(0);
+  const [historyBusy, setHistoryBusy] = useState(false);
   const [mode, setMode] = useState("class");
   const [panelOpen, setPanelOpen] = useState(true);
   const [masterFilters, setMasterFilters] = useState([]);
@@ -285,11 +302,95 @@ export default function ScheduleBuilder() {
     conflicts.find((c) => c.day === day && c.slot === slot && ((c.class_ids && c.class_ids.includes(classId)) || c.class_id === classId));
 
   const placeSlot = async ({ class_id, day, slot, subject_id, teacher_id }, force = false) => {
-    await api.post(`/schedule${force ? "?force=true" : ""}`, {
+    const r = await api.post(`/schedule${force ? "?force=true" : ""}`, {
       id: `sch_${Math.random().toString(16).slice(2, 14)}`,
       class_id, day, slot, subject_id, teacher_id,
     });
+    return r.data;
   };
+
+  // Tulis ulang dokumen slot apa adanya (id & flag forced dipertahankan) —
+  // dipakai undo/redo dan pemulihan slot asal saat pindah gagal.
+  const postSlotDoc = async (doc, force = false) => {
+    const r = await api.post(`/schedule${force || doc.forced ? "?force=true" : ""}`, {
+      id: doc.id, class_id: doc.class_id, day: doc.day, slot: doc.slot,
+      subject_id: doc.subject_id, teacher_id: doc.teacher_id, forced: !!doc.forced,
+    });
+    return r.data;
+  };
+
+  const occupantAt = (day, slot, classId) =>
+    schedule.find((s) => s.class_id === classId && s.day === day && s.slot === slot) || null;
+
+  const bumpHistory = () => setHistoryVersion((v) => v + 1);
+  const pushHistory = (entry) => {
+    undoStackRef.current.push(entry);
+    redoStackRef.current = [];
+    bumpHistory();
+  };
+
+  // Terapkan keadaan yang diinginkan (before saat undo, after saat redo)
+  // pada satu sel: hapus kedua dokumen terkait lalu tulis ulang desired.
+  const applyDesired = async (change, desired) => {
+    const ids = [...new Set([change.before?.id, change.after?.id].filter(Boolean))];
+    for (const id of ids) {
+      try { await api.delete(`/schedule/${id}`); } catch (e) { /* sudah tidak ada */ }
+    }
+    if (desired) await postSlotDoc(desired, true);
+  };
+
+  const performUndo = async () => {
+    const entry = undoStackRef.current[undoStackRef.current.length - 1];
+    if (!entry || historyBusy) return;
+    setHistoryBusy(true);
+    try {
+      for (const ch of [...entry.changes].reverse()) await applyDesired(ch, ch.before);
+      undoStackRef.current.pop();
+      redoStackRef.current.push(entry);
+      bumpHistory();
+      toast.success(`Undo: ${entry.label}`);
+    } catch (e) {
+      toast.error(e.response?.data?.detail?.message || "Undo gagal");
+    } finally {
+      setHistoryBusy(false);
+      loadAll();
+    }
+  };
+
+  const performRedo = async () => {
+    const entry = redoStackRef.current[redoStackRef.current.length - 1];
+    if (!entry || historyBusy) return;
+    setHistoryBusy(true);
+    try {
+      for (const ch of entry.changes) await applyDesired(ch, ch.after);
+      redoStackRef.current.pop();
+      undoStackRef.current.push(entry);
+      bumpHistory();
+      toast.success(`Redo: ${entry.label}`);
+    } catch (e) {
+      toast.error(e.response?.data?.detail?.message || "Redo gagal");
+    } finally {
+      setHistoryBusy(false);
+      loadAll();
+    }
+  };
+
+  // Shortcut keyboard khusus mode Master (abaikan saat mengetik di input).
+  useEffect(() => {
+    if (mode !== "master") return undefined;
+    const onKey = (e) => {
+      const tag = (e.target?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const k = (e.key || "").toLowerCase();
+      if (k === "z" && e.shiftKey) { e.preventDefault(); performRedo(); }
+      else if (k === "z") { e.preventDefault(); performUndo(); }
+      else if (k === "y") { e.preventDefault(); performRedo(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, historyBusy]);
 
   const describeErr = (e) => e.response?.data?.detail?.message || e.response?.data?.detail || "Gagal memindahkan slot";
 
@@ -309,36 +410,54 @@ export default function ScheduleBuilder() {
     const activeData = active.data.current;
     const tryPlace = async (args, force = false) => {
       try {
-        await placeSlot(args, force);
-        return true;
+        return await placeSlot(args, force); // dokumen terpasang (untuk history)
       } catch (e) {
         const detail = e.response?.data?.detail;
         if (e.response?.status === 409 && detail?.can_force && !force) {
           if (window.confirm(`${detail.message}. Tetap tempatkan (dicatat sebagai konflik)?`)) {
             return tryPlace(args, true);
           }
-          return false;
+          return null;
         }
         toast.error(detail?.message || detail || "Gagal memindahkan slot");
-        return false;
+        return null;
       }
     };
     try {
       if (activeData.type === "assign") {
         const a = activeData.assignment;
         if (a.remaining <= 0) { toast.error("Jam mengajar sudah terpenuhi"); return; }
-        const ok = await tryPlace({ class_id: targetClassId, day, slot, subject_id: a.subject_id, teacher_id: a.teacher_id });
-        if (ok) toast.success(`Ditempatkan pada ${classMap[targetClassId]?.name || ""} ${DAY_ID[day]} JP ${slot}`);
+        const before = occupantAt(day, slot, targetClassId);
+        const placed = await tryPlace({ class_id: targetClassId, day, slot, subject_id: a.subject_id, teacher_id: a.teacher_id });
+        if (placed) {
+          toast.success(`Ditempatkan pada ${classMap[targetClassId]?.name || ""} ${DAY_ID[day]} JP ${slot}`);
+          if (mode === "master") {
+            pushHistory({
+              label: `Tempatkan ${classMap[targetClassId]?.name || ""} ${DAY_ID[day]} JP ${slot}`,
+              changes: [{ class_id: targetClassId, day, slot, before: before ? { ...before } : null, after: { ...placed } }],
+            });
+          }
+        }
       } else if (activeData.type === "slot") {
         const cell = activeData.cell;
         if (cell.day === day && cell.slot === slot && cell.class_id === targetClassId) return;
+        const beforeTarget = occupantAt(day, slot, targetClassId);
         await api.delete(`/schedule/${cell.id}`);
-        const ok = await tryPlace({ class_id: targetClassId, day, slot, subject_id: cell.subject_id, teacher_id: cell.teacher_id });
-        if (!ok) {
-          // kembalikan slot asal bila penempatan baru ditolak (mis. guru bentrok)
-          await placeSlot({ class_id: cell.class_id, day: cell.day, slot: cell.slot, subject_id: cell.subject_id, teacher_id: cell.teacher_id }, true);
+        const placed = await tryPlace({ class_id: targetClassId, day, slot, subject_id: cell.subject_id, teacher_id: cell.teacher_id });
+        if (!placed) {
+          // kembalikan slot asal (id & flag aslinya) bila penempatan baru ditolak
+          await postSlotDoc(cell, true);
         } else {
           toast.success(`Dipindahkan ke ${classMap[targetClassId]?.name || ""} ${DAY_ID[day]} JP ${slot}`);
+          if (mode === "master") {
+            pushHistory({
+              label: `Pindah ke ${classMap[targetClassId]?.name || ""} ${DAY_ID[day]} JP ${slot}`,
+              changes: [
+                { class_id: cell.class_id, day: cell.day, slot: cell.slot, before: { ...cell }, after: null },
+                { class_id: targetClassId, day, slot, before: beforeTarget ? { ...beforeTarget } : null, after: { ...placed } },
+              ],
+            });
+          }
         }
       }
       loadAll();
@@ -348,7 +467,17 @@ export default function ScheduleBuilder() {
     }
   };
 
-  const clearSlot = async (id) => { await api.delete(`/schedule/${id}`); loadAll(); };
+  const clearSlot = async (id) => {
+    const cell = schedule.find((s) => s.id === id) || null;
+    await api.delete(`/schedule/${id}`);
+    if (mode === "master" && cell) {
+      pushHistory({
+        label: `Hapus ${classMap[cell.class_id]?.name || ""} ${DAY_ID[cell.day]} JP ${cell.slot}`,
+        changes: [{ class_id: cell.class_id, day: cell.day, slot: cell.slot, before: { ...cell }, after: null }],
+      });
+    }
+    loadAll();
+  };
   const autoSchedule = async () => {
     setAutoLoading(true);
     try {
@@ -420,7 +549,7 @@ export default function ScheduleBuilder() {
       onDragCancel={() => setActiveDrag(null)}
     >
       <div className="p-8">
-        <div className="sticky top-3 z-30 h-0 pointer-events-none">
+        <div className="sticky top-3 z-50 h-0 pointer-events-none">
           <button
             data-testid="floating-panel-toggle-btn"
             onClick={() => setPanelOpen((v) => !v)}
@@ -430,7 +559,10 @@ export default function ScheduleBuilder() {
             {panelOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
           </button>
         </div>
-        <div className="flex items-start justify-between mb-6 flex-wrap gap-3">
+        <div
+          data-testid="schedule-builder-header"
+          className="sticky top-0 z-40 -mx-8 px-8 pt-6 pb-4 mb-6 flex items-start justify-between flex-wrap gap-3 bg-slate-50/95 backdrop-blur border-b border-slate-200/80"
+        >
           <div>
             <h1 className="text-3xl font-bold tracking-tight">Schedule Builder</h1>
             <p className="text-sm text-slate-500 mt-1">
@@ -462,6 +594,36 @@ export default function ScheduleBuilder() {
                 <LayoutGrid size={12} /> Master
               </button>
             </div>
+            {mode === "master" && (
+              <>
+                <Button
+                  data-testid="undo-btn"
+                  onClick={performUndo}
+                  disabled={historyBusy || undoStackRef.current.length === 0}
+                  variant="outline"
+                  className="border-slate-300 text-slate-700 hover:bg-slate-50"
+                  title={undoStackRef.current.length
+                    ? `Undo: ${undoStackRef.current[undoStackRef.current.length - 1].label} (Ctrl+Z)`
+                    : "Tidak ada yang bisa di-undo (Ctrl+Z)"}
+                >
+                  <Undo2 size={14} className="mr-1.5" />
+                  {historyBusy ? "Memproses..." : "Undo"}
+                </Button>
+                <Button
+                  data-testid="redo-btn"
+                  onClick={performRedo}
+                  disabled={historyBusy || redoStackRef.current.length === 0}
+                  variant="outline"
+                  className="border-slate-300 text-slate-700 hover:bg-slate-50"
+                  title={redoStackRef.current.length
+                    ? `Redo: ${redoStackRef.current[redoStackRef.current.length - 1].label} (Ctrl+Shift+Z / Ctrl+Y)`
+                    : "Tidak ada yang bisa di-redo (Ctrl+Shift+Z)"}
+                >
+                  <Redo2 size={14} className="mr-1.5" />
+                  Redo
+                </Button>
+              </>
+            )}
             {mode === "class" && (
               <Select value={selectedClassId} onValueChange={setSelectedClassId}>
                 <SelectTrigger data-testid="class-select" className="w-40 bg-white">
@@ -508,7 +670,7 @@ export default function ScheduleBuilder() {
 
         <div className={`grid grid-cols-1 gap-4 ${panelOpen ? "lg:grid-cols-[280px_1fr]" : "lg:grid-cols-1"}`}>
           {panelOpen && (
-          <aside className="bg-white border border-slate-200 rounded-lg p-4 h-fit lg:sticky top-4">
+          <aside className="bg-white border border-slate-200 rounded-lg p-4 h-fit sticky top-40 lg:top-[8.5rem] z-30 shadow-sm">
             <div className="flex items-center justify-between mb-3">
               <div>
                 <h3 className="font-semibold text-sm text-slate-900 tracking-tight">Belum Terjadwal</h3>
@@ -526,7 +688,7 @@ export default function ScheduleBuilder() {
                 <span>Tambahkan penugasan (Teaching Load) untuk mulai menjadwalkan.</span>
               </div>
             ) : (
-              <div className="space-y-2 max-h-[70vh] overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-[calc(100vh-13rem)] lg:max-h-[calc(100vh-11rem)] overflow-y-auto pr-1">
                 {(mode === "class" ? classAssignments : allPool).map((a) => (
                   <DraggablePoolCard
                     key={a.id}
@@ -628,7 +790,9 @@ export default function ScheduleBuilder() {
           <div className="min-w-0">
           <div className="bg-white border border-slate-200 rounded-lg matrix-scroll">
             <div className="px-3 py-2 text-[11px] text-slate-500 border-b border-slate-100">
-              Mode Master — sel menampilkan kode <span className="font-mono font-semibold">noGuru/kodeMapel</span> (arahkan kursor untuk detail). Seret kartu ke kolom kelas tujuan.
+              Mode Master — sel menampilkan kode <span className="font-mono font-semibold">noGuru/kodeMapel</span> (arahkan kursor untuk detail). Seret kartu ke kolom kelas tujuan.{" "}
+              <span className="inline-block align-middle px-1.5 py-px rounded border-2 border-blue-700 bg-blue-500/40 text-blue-900 font-semibold" data-testid="master-forced-legend">biru = forced manual</span>{" "}
+              Men-drop kartu pada blok konflik/unavailable akan menanyakan konfirmasi lalu menempatkannya sebagai forced (fill biru).
             </div>
             <div className="px-3 py-2 border-b border-slate-100 flex items-center gap-2 flex-wrap bg-slate-50/60">
               <div className="flex items-center gap-1.5">
@@ -732,8 +896,9 @@ export default function ScheduleBuilder() {
                                         cell={entry}
                                         code={codeFor(entry)}
                                         color={subjectMap[entry.subject_id]?.color || "#059669"}
-                                        title={`${teacherMap[entry.teacher_id]?.name || "?"} — ${subjectMap[entry.subject_id]?.name || "?"} (${c.name})${conflict ? `\n⚠ ${conflictSnippet(conflict, teacherMap, classMap)}` : ""}`}
+                                        title={`${teacherMap[entry.teacher_id]?.name || "?"} — ${subjectMap[entry.subject_id]?.name || "?"} (${c.name})${entry.forced ? "\n🔵 Forced manual — sengaja ditempatkan pada blok konflik/unavailable" : ""}${conflict ? `\n⚠ ${conflictSnippet(conflict, teacherMap, classMap)}` : ""}`}
                                         conflict={conflict}
+                                        forced={!!entry.forced}
                                         dimmed={!cellMatchesFilter(entry)}
                                         onClear={() => clearSlot(entry.id)}
                                       />
