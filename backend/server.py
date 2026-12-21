@@ -1895,6 +1895,85 @@ def _runs_of(slots_sorted: List[int], k: int, breaks: set) -> List[List[int]]:
     return out
 
 
+def _teacher_priority_metrics(assignments: List[dict], teacher_map: Dict[str, dict],
+                              valid_slots_by_day: Optional[Dict[str, set]] = None) -> Dict[str, dict]:
+    """Profil keketatan tiap guru: seberapa sempit ruang geraknya vs beban JP-nya.
+
+    Guru seperti Herlan (29 JP, hanya 30 slot tersedia, slack 1) atau Nuzlia
+    harus ditempatkan PERTAMA — bila guru fleksibel menyusun jadwal duluan,
+    slot-slot langka itu habis dan guru ketat selalu jadi konflik di akhir.
+    Kunci urutan (paling ketat dulu): slack terkecil -> utilisasi tertinggi ->
+    hari tersedia tersedikit -> slot tersedia tersedikit -> JP terbanyak.
+    """
+    valid_slots_by_day = valid_slots_by_day or {}
+    jp_by_teacher: Dict[str, int] = {}
+    for a in assignments:
+        jp_by_teacher[a["teacher_id"]] = jp_by_teacher.get(a["teacher_id"], 0) + int(a.get("hours_per_week") or 0)
+
+    metrics: Dict[str, dict] = {}
+    for tid, t in teacher_map.items():
+        avail = t.get("availability", {}) or {}
+        avail_slots = 0
+        avail_days = 0
+        avail_set = set()
+        for day in DAYS:
+            day_avail = [s for s in sorted(valid_slots_by_day.get(day, set()))
+                         if avail.get(f"{day}-{s}", "available") != "unavailable"]
+            avail_slots += len(day_avail)
+            if day_avail:
+                avail_days += 1
+            avail_set.update((day, s) for s in day_avail)
+        jp = jp_by_teacher.get(tid, 0)
+        slack = avail_slots - jp
+        util = (jp / avail_slots) if avail_slots else (2.0 if jp else 0.0)
+        # Bobot penalti CP-SAT: guru nyaris jenuh (util -> 1) jauh lebih mahal
+        # dilanggar daripada guru luang, agar solver mengorbankan yang fleksibel.
+        util_eff = min(util, 1.0)
+        weight = 1.0 + 30.0 * (util_eff ** 6)
+        if util > 1.0:
+            weight *= util * util
+        metrics[tid] = {
+            "teacher_id": tid, "name": t.get("name", tid),
+            "jp": jp, "avail_slots": avail_slots, "avail_days": avail_days,
+            "slack": slack, "util": round(util, 4),
+            "avail_set": avail_set,
+            "weight": max(1, int(round(weight))),
+        }
+    return metrics
+
+
+def _priority_key(m: dict):
+    """Kunci urutan guru paling ketat (untuk sorting naik)."""
+    return (m["slack"], -m["util"], m["avail_days"], m["avail_slots"], -m["jp"], m["name"])
+
+
+def _teacher_ranks(metrics: Dict[str, dict]) -> Dict[str, int]:
+    """Rank 0 = guru paling ketat/paling diprioritaskan."""
+    ordered = sorted(metrics.values(), key=_priority_key)
+    return {m["teacher_id"]: i for i, m in enumerate(ordered)}
+
+
+def _build_slot_demand(assignments: List[dict], teacher_map: Dict[str, dict],
+                       metrics: Dict[str, dict], valid_slots_by_day: Dict[str, set],
+                       limits: Optional[Dict[str, Dict[str, int]]] = None) -> Dict[tuple, float]:
+    """Tekanan permintaan per (kelas, hari, slot): total bobot guru ketat yang
+    (masih) butuh slot itu. Dipakai sebagai least-constraining-value: penempatan
+    pada slot bertekanan rendah menyisakan slot langka untuk guru ketat."""
+    demand: Dict[tuple, float] = {}
+    limits = limits or {}
+    for a in assignments:
+        m = metrics.get(a["teacher_id"])
+        if not m:
+            continue
+        w = float(m["weight"]) * max(1, int(a.get("hours_per_week") or 0))
+        for day in DAYS:
+            for s in valid_slots_for(valid_slots_by_day, limits, a["class_id"], day):
+                if (day, s) in m["avail_set"]:
+                    key = (a["class_id"], day, s)
+                    demand[key] = demand.get(key, 0.0) + w
+    return demand
+
+
 def _greedy_fill(assignments: List[dict], teacher_map: Dict[str, dict],
                  existing: List[dict], valid_slots_by_day: Dict[str, set],
                  breaks_after: Optional[Dict[str, set]] = None,
@@ -1909,7 +1988,14 @@ def _greedy_fill(assignments: List[dict], teacher_map: Dict[str, dict],
     Sisa JP yang bahkan tak muat satuan bersih TETAP dipasang (force) dengan
     pelanggaran minimal — selnya otomatis merah via detect_conflicts.
 
-    Dipakai oleh /schedule/auto dan /schedule/rebuild (logika identik).
+    Prioritas guru ketat: blok dipilih dinamis dengan MRV (kandidat bersih
+    tersedikit dulu), tie-break rank guru menurut slack/utilisasi
+    (_teacher_priority_metrics — guru fleksibilitas minimum & JP maksimum,
+    mis. Herlan/Nuzlia, selalu lebih dulu), dan nilai run dipilih dengan
+    least-constraining-value (slot bertekanan permintaan guru ketat rendah).
+
+    Dipakai oleh /schedule/auto dan /schedule/rebuild (logika identik), dan
+    sebagai hint untuk CP-SAT di solve_timetable_cpsat.
     """
     breaks_after = breaks_after or {}
     limits = limits or {}
@@ -1939,14 +2025,78 @@ def _greedy_fill(assignments: List[dict], teacher_map: Dict[str, dict],
         placed_per_assignment[k] = placed_per_assignment.get(k, 0) + 1
         triple_slots.setdefault(k, set()).add((s["day"], s["slot"]))
 
-    # Sort assignments: those with more constrained teachers first
-    def teacher_constraint_count(a):
-        t = teacher_map.get(a["teacher_id"])
-        if not t:
-            return 0
-        return sum(1 for v in t.get("availability", {}).values() if v == "unavailable")
+    # --- Prioritas guru: fleksibilitas minimum, JP maksimum didahulukan ---
+    # Guru ketat (slack kecil / utilisasi ~1, mis. Herlan, Nuzlia) ditempatkan
+    # pertama lewat pemilihan blok dinamis (MRV) di bawah, bukan urutan statis:
+    # setiap iterasi blok dengan kandidat bersih tersedikit yang dipilih duluan.
+    metrics = _teacher_priority_metrics(assignments, teacher_map, valid_slots_by_day)
+    teacher_rank = _teacher_ranks(metrics)
+    slot_demand = _build_slot_demand(assignments, teacher_map, metrics, valid_slots_by_day, limits)
+    day_index = {d: i for i, d in enumerate(DAYS)}
 
-    assignments_sorted = sorted(assignments, key=teacher_constraint_count, reverse=True)
+    # Bitmask occupancy per hari (slot s -> bit s-1) agar hitung kandidat MRV cepat.
+    class_mask: Dict[tuple, int] = {}    # (class_id, day) -> mask
+    teacher_mask: Dict[tuple, int] = {}  # (teacher_id, day) -> mask
+    triple_mask: Dict[tuple, int] = {}   # (teacher, subject, class, day) -> mask
+    teacher_day_load: Dict[tuple, int] = {}
+    teacher_avail_mask: Dict[tuple, int] = {}
+    for tid, m in metrics.items():
+        for day in DAYS:
+            mask = 0
+            for (d, s) in m["avail_set"]:
+                if d == day:
+                    mask |= 1 << (s - 1)
+            teacher_avail_mask[(tid, day)] = mask
+    for s in existing:
+        bit = 1 << (s["slot"] - 1)
+        class_mask[(s["class_id"], s["day"])] = class_mask.get((s["class_id"], s["day"]), 0) | bit
+        teacher_mask[(s["teacher_id"], s["day"])] = teacher_mask.get((s["teacher_id"], s["day"]), 0) | bit
+        tk = (s["teacher_id"], s["subject_id"], s["class_id"], s["day"])
+        triple_mask[tk] = triple_mask.get(tk, 0) | bit
+        lk = (s["teacher_id"], s["day"])
+        teacher_day_load[lk] = teacher_day_load.get(lk, 0) + 1
+
+    _runs_cache: Dict[tuple, list] = {}
+
+    def cached_runs(class_id: str, day: str, k: int) -> list:
+        key = (class_id, day, k)
+        if key not in _runs_cache:
+            out = []
+            for run in runs_of(valid_here(class_id, day), k, day):
+                mask = 0
+                for s in run:
+                    mask |= 1 << (s - 1)
+                out.append((run, mask))
+            _runs_cache[key] = out
+        return _runs_cache[key]
+
+    def clean_candidates(a: dict, k: int) -> list:
+        """Semua run bersih untuk satu blok (bebas bentrok, dalam availability,
+        tak dempet blok triple-sama; anti-dempet hanya untuk blok > 1 JP)."""
+        out = []
+        tid = a["teacher_id"]
+        tk_base = (tid, a["subject_id"], a["class_id"])
+        for day in DAYS:
+            run_mask_avail = teacher_avail_mask.get((tid, day), 0)
+            cmask = class_mask.get((a["class_id"], day), 0)
+            tmask = teacher_mask.get((tid, day), 0)
+            taken_mask = triple_mask.get((*tk_base, day), 0)
+            for run, mask in cached_runs(a["class_id"], day, k):
+                if mask & ~run_mask_avail:
+                    continue
+                if mask & cmask or mask & tmask:
+                    continue
+                if k > 1 and (((mask << 1) | (mask >> 1)) & taken_mask):
+                    continue
+                out.append((day, run, mask))
+        return out
+
+    def placement_score(a: dict, day: str, run: List[int]):
+        """Least-constraining value: tekanan slot rendah dulu, lalu hari guru
+        yang masih sepi, lalu urutan hari/slot natural."""
+        demand = sum(slot_demand.get((a["class_id"], day, s), 0.0) for s in run)
+        load = teacher_day_load.get((a["teacher_id"], day), 0)
+        return (demand, load, day_index.get(day, 99), run[0])
 
     def slot_free(a: dict, teacher: dict, day: str, slot: int,
                   class_slots: dict, teacher_slots: dict) -> bool:
@@ -1970,6 +2120,13 @@ def _greedy_fill(assignments: List[dict], teacher_map: Dict[str, dict],
         })
         class_slots[(a["class_id"], day, slot)] = True
         teacher_slots[(a["teacher_id"], day, slot)] = True
+        bit = 1 << (slot - 1)
+        class_mask[(a["class_id"], day)] = class_mask.get((a["class_id"], day), 0) | bit
+        teacher_mask[(a["teacher_id"], day)] = teacher_mask.get((a["teacher_id"], day), 0) | bit
+        tk = (a["teacher_id"], a["subject_id"], a["class_id"], day)
+        triple_mask[tk] = triple_mask.get(tk, 0) | bit
+        lk = (a["teacher_id"], day)
+        teacher_day_load[lk] = teacher_day_load.get(lk, 0) + 1
         placed_box[0] += 1
 
     def violation_score(a: dict, teacher: dict, day: str, slot: int,
@@ -1985,65 +2142,131 @@ def _greedy_fill(assignments: List[dict], teacher_map: Dict[str, dict],
         return score
 
     new_slots = []
-    for a in assignments_sorted:
-        teacher = teacher_map.get(a["teacher_id"])
-        if not teacher:
+    placed_box = [0]
+
+    # Ekspansi assignment yang masih kurang menjadi blok-blok 2/3 JP.
+    pending: List[dict] = []
+    seq = 0
+    for a in assignments:
+        if a["teacher_id"] not in teacher_map:
             continue
         needed = a["hours_per_week"] - placed_per_assignment.get(
             (a["teacher_id"], a["subject_id"], a["class_id"]), 0
         )
         if needed <= 0:
             continue
-        placed_box = [0]
-        key = (a["teacher_id"], a["subject_id"], a["class_id"])
-        taken = set(triple_slots.get(key, set()))  # slot triple ini (ada + baru), anti-dempet blok
         for k in split_blocks(needed):
-            done = False
-            if k > 1:
-                # cari run k slot berurutan di hari yang sama, tak bersentuhan
-                # dengan slot triple-sama (agar run maks 3) dan tak menyeberangi break
-                for day in DAYS:
-                    valid = valid_here(a["class_id"], day)
-                    for run in runs_of(valid, k, day):
-                        if (day, run[0] - 1) in taken or (day, run[-1] + 1) in taken:
-                            continue
-                        if all(slot_free(a, teacher, day, s, class_slots, teacher_slots) for s in run):
-                            for s in run:
-                                occupy(a, day, s, class_slots, teacher_slots, new_slots, placed_box)
-                                taken.add((day, s))
-                            done = True
-                            break
-                    if done:
-                        break
-            if not done:
-                # fallback: pasang satuan (first-fit) agar JP tidak hilang
-                for _ in range(k):
-                    for day in DAYS:
-                        valid = valid_here(a["class_id"], day)
-                        fitted = False
-                        for slot in valid:
-                            if slot_free(a, teacher, day, slot, class_slots, teacher_slots):
-                                occupy(a, day, slot, class_slots, teacher_slots, new_slots, placed_box)
-                                fitted = True
-                                break
-                        if fitted:
-                            break
-        short = needed - placed_box[0]
-        for _ in range(max(0, short)):
-            # FORCE: sisa JP wajib masuk tabel meski melanggar — pilih slot
-            # dengan skor pelanggaran terkecil (otomatis merah via detect_conflicts)
+            pending.append({"a": a, "k": k, "seq": seq})
+            seq += 1
+
+    force_units: List[dict] = []
+
+    def _is_top_tier(b: dict) -> bool:
+        # Tier teratas: utilisasi >= ~0,89 (weight>=16) — Herlan dkk.
+        return metrics.get(b["a"]["teacher_id"], {}).get("weight", 1) >= 16
+
+    def _rank_of(b: dict) -> int:
+        return teacher_rank.get(b["a"]["teacher_id"], 9999)
+
+    def clean_pass(only_top: bool = False) -> None:
+        """Run bersih berblok dengan MRV dinamis: kandidat bersih tersedikit
+        (dan, seri -> guru paling ketat, blok terbesar) ditempatkan duluan."""
+        while True:
+            best_block = None
+            best_cands = None
+            best_key = None
+            for b in pending:
+                if only_top and not _is_top_tier(b):
+                    continue
+                cands = clean_candidates(b["a"], b["k"])
+                if not cands:
+                    continue
+                key = (len(cands), _rank_of(b), -b["k"], b["seq"])
+                if best_key is None or key < best_key:
+                    best_key, best_block, best_cands = key, b, cands
+            if best_block is None:
+                return
+            a = best_block["a"]
+            day, run, _mask = min(best_cands, key=lambda c: placement_score(a, c[0], c[1]))
+            for s in run:
+                occupy(a, day, s, class_slots, teacher_slots, new_slots, placed_box)
+            pending.remove(best_block)
+
+    def singles_pass(blocks_sorted: List[dict]) -> None:
+        """Blok yang tak muat utuh dipasang satuan bersih per JP dengan MRV
+        dinamis: setiap iterasi JP dari blok dengan slot bersih tersedikit
+        yang ditempatkan duluan (tie-break: guru paling ketat), slot dipilih
+        least-constraining. Blok yang slot bersihnya habis ditunda ke force
+        tanpa memblokir blok lain. Sisa tak muat bersih -> force_units."""
+        units = []
+        for b in blocks_sorted:
+            if b["a"]["teacher_id"] not in teacher_map:
+                continue
+            units.append({"b": b, "left": b["k"]})
+        exhausted = set()
+        while True:
+            best_unit = None
+            best_cands = None
+            best_key2 = None
+            for u in units:
+                b = u["b"]
+                if u["left"] <= 0 or id(b) in exhausted:
+                    continue
+                a = b["a"]
+                teacher = teacher_map[a["teacher_id"]]
+                cands = [(day, slot) for day in DAYS
+                         for slot in valid_here(a["class_id"], day)
+                         if slot_free(a, teacher, day, slot, class_slots, teacher_slots)]
+                if not cands:
+                    exhausted.add(id(b))
+                    continue
+                key = (len(cands), _rank_of(b), b["seq"])
+                if best_key2 is None or key < best_key2:
+                    best_key2, best_unit, best_cands = key, u, cands
+            if best_unit is None:
+                break
+            a = best_unit["b"]["a"]
+            day, slot = min(best_cands, key=lambda c: placement_score(a, c[0], [c[1]]))
+            occupy(a, day, slot, class_slots, teacher_slots, new_slots, placed_box)
+            best_unit["left"] -= 1
+        for u in units:
+            if u["left"] > 0:
+                force_units.append({"a": u["b"]["a"], "count": u["left"]})
+            if u["b"] in pending:
+                pending.remove(u["b"])
+
+    def _by_priority(blocks: List[dict]) -> List[dict]:
+        return sorted(blocks, key=lambda b: (_rank_of(b), -b["k"], b["seq"]))
+
+    # Fase prioritas guru ketat (tier atas): run bersih MRV, lalu satuan
+    # bersihnya — SEBELUM guru fleksibel menempatkan apa pun. Tanpa fase ini,
+    # blok guru ketat yang availability-nya terfragmentasi (tak ada run utuh)
+    # selalu kalah slot bersih oleh guru fleksibel dan berakhir forced.
+    clean_pass(only_top=True)
+    singles_pass(_by_priority([b for b in pending if _is_top_tier(b)]))
+
+    # Fase umum: sisa guru dengan MRV dinamis + satuan bersih.
+    clean_pass(only_top=False)
+    singles_pass(_by_priority(list(pending)))
+
+    # FORCE: sisa JP wajib masuk meski melanggar; pilih pelanggaran terkecil,
+    # tie-break slot bertekanan rendah (otomatis merah via konflik).
+    # force_units sudah terurut: tier atas lebih dulu.
+    for fu in force_units:
+        a = fu["a"]
+        teacher = teacher_map.get(a["teacher_id"])
+        if not teacher:
+            continue
+        for _ in range(fu["count"]):
             best = None
-            best_score = None
+            best_key3 = None
             for day in DAYS:
                 for slot in valid_here(a["class_id"], day):
                     sc = violation_score(a, teacher, day, slot, class_slots, teacher_slots)
-                    if best_score is None or sc < best_score:
-                        best_score = sc
-                        best = (day, slot)
-                        if sc == 0:
-                            break
-                if best_score == 0:
-                    break
+                    k3 = (sc, slot_demand.get((a["class_id"], day, slot), 0.0),
+                          day_index.get(day, 99), slot)
+                    if best_key3 is None or k3 < best_key3:
+                        best_key3, best = k3, (day, slot)
             if best is None:
                 break
             occupy(a, best[0], best[1], class_slots, teacher_slots, new_slots, placed_box)
@@ -2061,62 +2284,164 @@ def solve_timetable_cpsat(assignments: List[dict], teacher_map: Dict[str, dict],
     - Tiap blok WAJIB terpasang tepat sekali sebagai 1 run berurutan
       (tak menyeberangi break) -> tidak ada slot tersisa.
     - Bentrok guru, bentrok kelas, dan pelanggaran availability dimodelkan
-      sebagai penalti (100/100/10 per slot) yang diminimalkan.
+      sebagai penalti (100/100/10 per slot) yang diminimalkan, DIBOBOT per guru
+      menurut keketatannya (_teacher_priority_metrics): melanggar guru nyaris
+      jenuh (mis. Herlan/Nuzlia) jauh lebih mahal daripada guru fleksibel.
+    - Blok guru paling ketat diputuskan solver lebih dulu (decision strategy)
+      dan diberi hint dari greedy MRV, sehingga guru ketat tidak menjadi
+      korban konflik saat waktu pencarian habis.
     - Penalti 0 + status OPTIMAL = solusi nol-konflik yang terbukti optimal.
     """
     from ortools.sat.python import cp_model
 
     model = cp_model.CpModel()
-    # susun blok
-    blocks = []  # {teacher_id, subject_id, class_id, k}
+    limits = limits or {}
+    day_slots_for = lambda cid, d: sorted(valid_slots_for(valid_slots_by_day, limits, cid, d))
+
+    # Prioritas guru: guru fleksibilitas minimum & JP maksimum (Herlan/Nuzlia)
+    # blok-bloknya diputuskan solver PERTAMA dan pelanggaran terhadapnya
+    # berbobot jauh lebih mahal, agar bila solusi nol-konflik tak ada, yang
+    # dikorbankan adalah guru fleksibel — bukan guru ketat yang di akhir
+    # selalu muncul sebagai konflik (perilaku lama: semua penalti sama rata).
+    metrics = _teacher_priority_metrics(assignments, teacher_map, valid_slots_by_day)
+    teacher_rank = _teacher_ranks(metrics)
+    slot_demand = _build_slot_demand(assignments, teacher_map, metrics, valid_slots_by_day, limits)
+    day_index = {d: i for i, d in enumerate(DAYS)}
+
+    # susun blok beserta kandidat run-nya (belum jadi variabel)
+    raw_blocks = []  # {teacher_id, subject_id, class_id, k, cands:[(day,run,unav,demand)], clean}
     for a in assignments:
         need = int(a.get("hours_per_week") or 0)
         if need <= 0 or a.get("teacher_id") not in teacher_map:
             continue
+        teacher = teacher_map[a["teacher_id"]]
         for k in _split_blocks(need):
-            blocks.append({"teacher_id": a["teacher_id"], "subject_id": a["subject_id"],
-                           "class_id": a["class_id"], "k": k})
+            cands = []
+            for day in DAYS:
+                for run in _runs_of(day_slots_for(a["class_id"], day), k, breaks_after.get(day, set())):
+                    unav = sum(1 for s in run
+                               if teacher.get("availability", {}).get(f"{day}-{s}", "available") == "unavailable")
+                    dem = sum(slot_demand.get((a["class_id"], day, s), 0.0) for s in run)
+                    cands.append((day, tuple(run), unav, dem))
+            if not cands:  # tak ada run valid untuk blok ini (konfigurasi ekstrem)
+                return {"status": "INFEASIBLE_MODEL", "entries": [], "penalty": None, "wall_time": 0.0}
+            # Kandidat terbaik dulu: tanpa pelanggaran availability, tekanan rendah.
+            cands.sort(key=lambda c: (c[2], c[3], day_index.get(c[0], 99), c[1][0]))
+            clean = sum(1 for c in cands if c[2] == 0)
+            # Tier teratas (weight >= 16, utilisasi >= ~0,89 — mis. Herlan):
+            # availability adalah constraint KERAS. Kandidat yang melanggar
+            # availability dibuang dari model, sehingga solusi apa pun yang
+            # dikembalikan solver dijamin nol pelanggaran availability untuk
+            # guru-guru ini (kecuali blok yang memang tak punya run bersih).
+            # Model tetap selalu feasible: bentrok kelas/guru tetap soft.
+            if metrics.get(a["teacher_id"], {}).get("weight", 1) >= 16 and clean > 0:
+                cands = [c for c in cands if c[2] == 0]
+            raw_blocks.append({"teacher_id": a["teacher_id"], "subject_id": a["subject_id"],
+                               "class_id": a["class_id"], "k": k, "cands": cands, "clean": clean})
 
-    day_slots = {d: sorted(valid_slots_by_day.get(d, set())) for d in DAYS}
-    limits = limits or {}
-    day_slots_for = lambda cid, d: sorted(valid_slots_for(valid_slots_by_day, limits, cid, d))
+    # Urutan keputusan: guru paling ketat dulu, lalu kandidat bersih tersedikit
+    # (MRV), lalu blok terbesar.
+    raw_blocks.sort(key=lambda b: (teacher_rank.get(b["teacher_id"], 9999), b["clean"], -b["k"],
+                                   b["teacher_id"], b["class_id"], b["subject_id"]))
+    blocks = [{kk: b[kk] for kk in ("teacher_id", "subject_id", "class_id", "k")} for b in raw_blocks]
+
     y_vars = []  # (block_idx, day, run_tuple, var, unav_count)
+    decision_vars = []
     cover_teacher: Dict[tuple, list] = {}  # (t,day,slot) -> [var]
-    cover_class: Dict[tuple, list] = {}  # (c,day,slot) -> [var]
+    cover_class: Dict[tuple, list] = {}    # (c,day,slot) -> [(var, teacher_id)]
     obj_terms = []
-    for bi, b in enumerate(blocks):
-        teacher = teacher_map[b["teacher_id"]]
+    block_cand_vars = []  # per blok (urut prioritas): [(day, run, var)]
+    for bi, b in enumerate(raw_blocks):
+        w_t = metrics.get(b["teacher_id"], {}).get("weight", 1)
         cands = []
-        for day in DAYS:
-            for run in _runs_of(day_slots_for(b["class_id"], day), b["k"], breaks_after.get(day, set())):
-                unav = sum(1 for s in run
-                           if teacher.get("availability", {}).get(f"{day}-{s}", "available") == "unavailable")
-                v = model.NewBoolVar(f"b{bi}_{day}_{run[0]}")
-                cands.append((day, tuple(run), v, unav))
-                for s in run:
-                    cover_teacher.setdefault((b["teacher_id"], day, s), []).append(v)
-                    cover_class.setdefault((b["class_id"], day, s), []).append(v)
-        if not cands:  # tak ada run valid untuk blok ini (konfigurasi ekstrem)
-            return {"status": "INFEASIBLE_MODEL", "entries": [], "penalty": None, "wall_time": 0.0}
-        model.Add(sum(v for _, _, v, _ in cands) == 1)
-        for day, run, v, unav in cands:
-            y_vars.append((bi, day, run, v, unav))
+        cand_vars = []
+        for day, run, unav, _dem in b["cands"]:
+            v = model.NewBoolVar(f"b{bi}_{day}_{run[0]}")
+            cands.append(v)
+            cand_vars.append((day, run, v))
+            decision_vars.append(v)
+            for s in run:
+                cover_teacher.setdefault((b["teacher_id"], day, s), []).append(v)
+                cover_class.setdefault((b["class_id"], day, s), []).append((v, b["teacher_id"]))
             if unav:
-                obj_terms.append(unav * 10 * v)
+                obj_terms.append(unav * 10 * w_t * v)
+        model.Add(sum(cands) == 1)
+        block_cand_vars.append(cand_vars)
+        for (day, run, v), (_d, _r, unav, _dem) in zip(cand_vars, b["cands"]):
+            y_vars.append((bi, day, run, v, unav))
 
-    # beban per sel -> penalti bentrok
+    # Hint dari greedy MRV (sudah memprioritaskan guru ketat): solver memulai
+    # dari solusi bagus itu dan memperbaikinya, alih-alih menyerahkan guru
+    # ketat ke konflik saat waktu pencarian habis.
+    try:
+        greedy_entries = _greedy_fill(assignments, teacher_map, [], valid_slots_by_day,
+                                      breaks_after, limits)
+    except Exception:
+        greedy_entries = []
+    greedy_runs = set()
+    _grp: Dict[tuple, List[int]] = {}
+    for e in greedy_entries:
+        _grp.setdefault((e["teacher_id"], e["subject_id"], e["class_id"], e["day"]), []).append(e["slot"])
+    for (tid, sid, cid, day), slots in _grp.items():
+        slots = sorted(slots)
+        run = [slots[0]]
+        for s in slots[1:]:
+            if s == run[-1] + 1:
+                run.append(s)
+            else:
+                greedy_runs.add((tid, sid, cid, day, tuple(run)))
+                run = [s]
+        greedy_runs.add((tid, sid, cid, day, tuple(run)))
+    for bi, b in enumerate(raw_blocks):
+        hit = None
+        for day, run, v in block_cand_vars[bi]:
+            key = (b["teacher_id"], b["subject_id"], b["class_id"], day, run)
+            if key in greedy_runs:
+                hit = v
+                greedy_runs.discard(key)
+                break
+        if hit is None and block_cand_vars[bi]:
+            # Hint lengkap: blok tanpa padanan run greedy di-hint ke kandidat
+            # terbaiknya, agar solver punya titik awal utuh untuk diperbaiki.
+            hit = block_cand_vars[bi][0][2]
+        if hit is not None:
+            for _day, _run, v in block_cand_vars[bi]:
+                model.AddHint(v, 1 if v is hit else 0)
+
+    # Keputusan solver mengikuti urutan prioritas guru (ketat dulu), nilai 1
+    # dicoba pertama sesuai urutan kandidat terbaik di atas.
+    if decision_vars:
+        model.AddDecisionStrategy(decision_vars, cp_model.CHOOSE_FIRST, cp_model.SELECT_MAX_VALUE)
+
+    # beban per sel -> penalti bentrok, berbobot guru terkait
     for key, vs in cover_teacher.items():
-        load = sum(vs)
         if len(vs) > 1:
+            w_t = metrics.get(key[0], {}).get("weight", 1)
             over = model.NewIntVar(0, len(vs), f"ot_{key}")
-            model.Add(over >= load - 1)
-            obj_terms.append(100 * over)
+            model.Add(over >= sum(vs) - 1)
+            obj_terms.append(100 * w_t * over)
     for key, vs in cover_class.items():
-        load = sum(vs)
         if len(vs) > 1:
+            weights = [metrics.get(tid, {}).get("weight", 1) for _v, tid in vs]
+            w_min_c = min(weights)
             over = model.NewIntVar(0, len(vs), f"oc_{key}")
-            model.Add(over >= load - 1)
-            obj_terms.append(100 * over)
+            model.Add(over >= sum(v for v, _t in vs) - 1)
+            obj_terms.append(100 * w_min_c * over)
+            # Bentrok kelas yang melibatkan guru ketat jauh lebih mahal daripada
+            # bentrok sesama guru fleksibel: bila sel ini bentrok (flag=1),
+            # SETIAP variabel terpilih di sel ikut terkena penalti bobotnya
+            # sendiri (bukan rata-rata kandidat, yang membuat solver acuh
+            # guru mana yang ditumpuk). Sel homogen dilewati (scalar di atas
+            # sudah eksak) agar model tetap ramping.
+            if max(weights) > w_min_c:
+                flag = model.NewBoolVar(f"ocf_{key}")
+                model.Add(flag <= over)
+                model.Add((len(vs) - 1) * flag >= over)
+                for idx_c, (v, tid) in enumerate(vs):
+                    pv = model.NewBoolVar(f"ocp_{key}_{idx_c}")
+                    model.Add(pv <= v)
+                    model.Add(pv >= v + flag - 1)
+                    obj_terms.append(100 * metrics.get(tid, {}).get("weight", 1) * pv)
 
     model.Minimize(sum(obj_terms))
     solver = cp_model.CpSolver()
@@ -2125,7 +2450,35 @@ def solve_timetable_cpsat(assignments: List[dict], teacher_map: Dict[str, dict],
     status = solver.Solve(model)
     name = {cp_model.OPTIMAL: "OPTIMAL", cp_model.FEASIBLE: "FEASIBLE",
             cp_model.INFEASIBLE: "INFEASIBLE", cp_model.UNKNOWN: "UNKNOWN"}.get(status, str(status))
+    def _weighted_score(ents: List[dict]) -> int:
+        """Skor konflik nyata berbobot guru (satuan sama untuk CP-SAT & greedy):
+        availability 10*bobot, bentrok guru/kelas 100*bobot per slot tumpang-tindih."""
+        score = 0
+        t_cells: Dict[tuple, int] = {}
+        c_cells: Dict[tuple, list] = {}
+        for e in ents:
+            w_e = metrics.get(e["teacher_id"], {}).get("weight", 1)
+            tk = (e["teacher_id"], e["day"], e["slot"])
+            t_cells[tk] = t_cells.get(tk, 0) + 1
+            c_cells.setdefault((e["class_id"], e["day"], e["slot"]), []).append(w_e)
+            tchr = teacher_map.get(e["teacher_id"], {})
+            if tchr.get("availability", {}).get(f"{e['day']}-{e['slot']}", "available") == "unavailable":
+                score += 10 * w_e
+        for (tid_e, _d, _s), cnt in t_cells.items():
+            if cnt > 1:
+                score += (cnt - 1) * 100 * metrics.get(tid_e, {}).get("weight", 1)
+        for ws in c_cells.values():
+            if len(ws) > 1:
+                score += (len(ws) - 1) * 100 * max(1, int(round(sum(ws) / len(ws))))
+        return score
+
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        # Solver gagal total: jangan biarkan pengguna tanpa jadwal — kembalikan
+        # hasil greedy MRV (yang memprioritaskan guru ketat) bila tersedia.
+        if greedy_entries:
+            return {"status": "FEASIBLE", "entries": greedy_entries,
+                    "penalty": _weighted_score(greedy_entries),
+                    "greedy_fallback": True, "wall_time": solver.WallTime()}
         return {"status": name, "entries": [], "penalty": None, "wall_time": solver.WallTime()}
 
     entries = []
@@ -2136,7 +2489,16 @@ def solve_timetable_cpsat(assignments: List[dict], teacher_map: Dict[str, dict],
                 entries.append({"id": new_id("sch"), "class_id": b["class_id"], "day": day,
                                 "slot": s, "subject_id": b["subject_id"],
                                 "teacher_id": b["teacher_id"]})
-    return {"status": name, "entries": entries, "penalty": int(solver.ObjectiveValue()),
+    penalty = int(solver.ObjectiveValue())
+    # Jaring pengaman: inkumben CP-SAT bisa lebih buruk daripada greedy MRV
+    # bila waktu habis sebelum optimal (model blok kaku < fleksibilitas
+    # satuan greedy). Dalam hal itu kembalikan greedy — AI Optimizer tidak
+    # boleh menghasilkan jadwal yang lebih buruk daripada tombol Build.
+    greedy_score = _weighted_score(greedy_entries) if greedy_entries else None
+    if greedy_score is not None and _weighted_score(entries) > greedy_score:
+        return {"status": "FEASIBLE", "entries": greedy_entries, "penalty": greedy_score,
+                "greedy_fallback": True, "wall_time": solver.WallTime()}
+    return {"status": name, "entries": entries, "penalty": penalty,
             "wall_time": solver.WallTime()}
 
 
@@ -2169,6 +2531,7 @@ async def optimize_schedule(request: Request, time_limit: float = 60.0):
     conflicts = detect_conflicts(schedule, teachers, valid_slots_by_day, limits)
     return {"ok": True, "placed": len(result["entries"]), "total_slots": len(schedule),
             "solver_status": result["status"], "penalty": result["penalty"],
+            "greedy_fallback": bool(result.get("greedy_fallback")),
             "wall_time": round(result["wall_time"], 1),
             "conflicts_remaining": len(conflicts), "conflicts": conflicts}
 
